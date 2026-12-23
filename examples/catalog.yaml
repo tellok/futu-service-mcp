@@ -1,0 +1,17 @@
+version: 2
+name: futu-service
+displayName: Futu Service
+registry:
+  futu-service:
+    title: Futu Service
+    description: Read-only Futu channel
+    type: remote
+    remote:
+      transport_type: streamable-http
+      url: https://futu.example.com/mcp
+      headers:
+        Authorization: "Bearer ${FUTU_GATEWAY_TOKEN}"
+    secrets:
+      - name: futu-service.token
+        env: FUTU_GATEWAY_TOKEN
+    tools: []
