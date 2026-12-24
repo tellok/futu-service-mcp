@@ -85,7 +85,8 @@ def prepare(root):
     require(record, "No pending release")
     subprocess.run([CLI, "version"], cwd=root, check=True)
     subprocess.run(
-        ["pnpm", "install", "--lockfile-only", "--offline", "--ignore-scripts"],
+        # npm's pnpm launcher needs Bash's script fallback on Linux ARM64.
+        ["bash", "-c", "pnpm install --lockfile-only --offline --ignore-scripts"],
         cwd=root,
         check=True,
     )
