@@ -26,7 +26,8 @@ GUIDE = Path(__file__).with_name("SKILL.md").read_text()
 URI = "skill://futu-service/futu-service/SKILL.md"
 logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("uvicorn.error")
-server = Server("futu-service-mcp")
+VERSION = json.loads(Path(__file__).with_name("package.json").read_text())["version"]
+server = Server("futu-service-mcp", version=VERSION)
 manager = StreamableHTTPSessionManager(
     server, stateless=True, json_response=True, max_request_body_size=65536
 )
@@ -290,7 +291,7 @@ async def lifespan(app):
 
 
 app = FastAPI(
-    title="Futu Service MCP", version="1.0.0", lifespan=lifespan, redoc_url=None
+    title="Futu Service MCP", version=VERSION, lifespan=lifespan, redoc_url=None
 )
 hosts = set(os.getenv("ALLOWED_HOSTS", "localhost,127.0.0.1").split(","))
 bearer = HTTPBearer(auto_error=False)

@@ -1,0 +1,13 @@
+name: Locked Changesets toolchain
+description: Install the release CLI without running package lifecycle scripts
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v6
+      with:
+        node-version: '24'
+        package-manager-cache: false
+    - shell: bash
+      run: |
+        npm install --global --ignore-scripts pnpm@12.23.0
+        pnpm install --frozen-lockfile --ignore-scripts

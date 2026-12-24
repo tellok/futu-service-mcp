@@ -20,7 +20,9 @@ async def check(base_url, token):
         async with streamable_http_client(
             base_url + "/mcp", http_client=client
         ) as (read, write, _), ClientSession(read, write) as session:
-            await session.initialize()
+            init = await session.initialize()
+            manifest = Path(__file__).with_name("package.json")
+            assert init.serverInfo.version == json.loads(manifest.read_text())["version"]
             names = {tool.name for tool in (await session.list_tools()).tools}
             assert len(names) == 12
             for name in ("futu_status", "futu_get_skill_guide"):

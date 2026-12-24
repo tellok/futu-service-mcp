@@ -7,3 +7,6 @@ data/
 *.secret
 *.log
 SHA256SUMS
+
+node_modules/
+.release-tmp/

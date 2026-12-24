@@ -4,7 +4,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt && mkdir /data /config && chown 65532:65532 /data /config
 FROM deps
-COPY service.py channel.py admin.py SKILL.md ./
+COPY package.json service.py channel.py admin.py SKILL.md ./
 USER 65532:65532
 VOLUME ["/data"]
 EXPOSE 8000

@@ -1,0 +1,12 @@
+{
+  "name": "futu-service-mcp",
+  "version": "1.0.0",
+  "private": true,
+  "packageManager": "pnpm@12.23.0",
+  "scripts": {
+    "changeset": "changeset"
+  },
+  "devDependencies": {
+    "@changesets/cli": "3.2.0"
+  }
+}

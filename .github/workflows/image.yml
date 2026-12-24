@@ -1,49 +1,105 @@
-name: ARM64 image
+name: Release ARM64 image
 on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      pr:
+        description: Original merged version PR number
+        required: true
+        type: string
+      merge_sha:
+        description: Original full merge SHA on main
+        required: true
+        type: string
 permissions:
   contents: read
-  packages: write
+  pull-requests: read
 jobs:
-  build:
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 15
+  gate:
+    runs-on: ubuntu-latest
+    if: github.repository == 'tellok/futu-service-mcp' && github.ref == 'refs/heads/main' && !github.event.deleted
+    outputs:
+      sources: ${{ steps.gate.outputs.sources }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/eligible.py
+  release:
+    needs: gate
+    if: needs.gate.outputs.sources != '[]' && needs.gate.outputs.sources != ''
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        source: ${{ fromJSON(needs.gate.outputs.sources) }}
+    concurrency:
+      group: publish-futu-service-mcp
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    permissions:
+      contents: write
+      packages: write
+    env:
+      IMAGE: ghcr.io/tellok/futu-service-mcp
+      SOURCE: ${{ matrix.source }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ matrix.source }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/toolchain
+      - id: unit
+        name: Reproduce the approved tree
+        run: python3 scripts/version.py verify
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - name: Verify transport
-        run: |
-          python -m pip install -q -r requirements.txt
-          python -m unittest -v test_service test_provider
-          python smoke.py
-          FUTU_PROVIDER=moomoo python -m unittest -v test_service test_provider
-          FUTU_PROVIDER=moomoo python smoke.py
-      - name: Build and verify
-        run: |
-          set -eu
-          test "$(uname -m)" = aarch64
-          image=ghcr.io/tellok/futu-service-mcp:$GITHUB_SHA
-          docker build --platform linux/arm64 --label org.opencontainers.image.revision=$GITHUB_SHA --label org.opencontainers.image.source=https://github.com/tellok/futu-service-mcp -t "$image" .
-          docker run --rm --network none --read-only "$image" -c 'import service; assert len(service.app.openapi()["paths"]) == 12'
-          docker image inspect "$image" --format '{{.Id}}' > image-id
-          docker save "$image" | gzip -1 > image.tar.gz
-          sha256sum image.tar.gz > SHA256SUMS
-      - uses: actions/upload-artifact@v4
-        with:
-          name: futu-service-mcp-linux-arm64
-          path: |
-            image.tar.gz
-            image-id
-            SHA256SUMS
-          compression-level: 0
-          retention-days: 7
-      - name: Publish commit image
+      - run: bash scripts/check.sh
+      - id: policy
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/policy.py
+      - if: steps.policy.outputs.reuse != 'true'
+        uses: tellok/actions/github-actions/build-image@9df224593aad286a012adc6760fa7de7cb175e22
+        with:
+          platforms: linux/arm64
+          tags: ${{ env.IMAGE }}:${{ steps.unit.outputs.version }}
+          labels: |
+            org.opencontainers.image.revision=${{ matrix.source }}
+            org.opencontainers.image.version=${{ steps.unit.outputs.version }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+      - id: archive
+        run: bash scripts/package.sh
+      - id: push
+        uses: tellok/actions/github-actions/publish-image@9df224593aad286a012adc6760fa7de7cb175e22
+        with:
+          archive: ${{ steps.archive.outputs.archive }}
+          identity-file: .release-tmp/identity.json
+          image: ${{ env.IMAGE }}
+          tags: ${{ steps.policy.outputs.tags }}
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Verify published image and record digest
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
         run: |
-          echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          docker push ghcr.io/tellok/futu-service-mcp:$GITHUB_SHA
+          docker pull --platform linux/arm64 "$IMAGE@$DIGEST"
+          test "$(docker image inspect "$IMAGE@$DIGEST" --format '{{.Id}}')" = "$(jq -r .imageId .release-tmp/identity.json)"
+          printf '\n%s@%s\n' "$IMAGE" "$DIGEST" >> .release-tmp/notes.md
+      - uses: tellok/actions/github-actions/github-release@9df224593aad286a012adc6760fa7de7cb175e22
+        with:
+          source: ${{ matrix.source }}
+          tag: v${{ steps.unit.outputs.version }}
+          name: futu-service-mcp v${{ steps.unit.outputs.version }}
+          notes-file: .release-tmp/notes.md
+          assets-file: .release-tmp/assets.json
+          latest: ${{ steps.policy.outputs.latest }}
