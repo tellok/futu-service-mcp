@@ -1,4 +1,4 @@
-"""Single-owner Futu transport. No trading operations or business rules."""
+"""One owner per provider and channel. No trading operations or business rules."""
 
 import asyncio
 import json
@@ -14,23 +14,33 @@ from websockets.asyncio.client import connect
 
 CONFIG = Path(os.getenv("CONFIG_DIR", "/config"))
 DATA = Path(os.getenv("DATA_DIR", "/data"))
-# Select exactly once per process. Never accept endpoint overrides from callers.
+# Legacy deployments may change the default. Callers can only select known providers.
 PROVIDER = os.getenv("FUTU_PROVIDER", "futu").strip().lower()
 DOMAINS = {"futu": "futunn.com", "moomoo": "moomoo.com"}
 if PROVIDER not in DOMAINS:
     raise SystemExit("FUTU_PROVIDER must be futu or moomoo")
-DOMAIN = DOMAINS[PROVIDER]
-API = f"https://webapi.{DOMAIN}"
-SOCKETS = {key: f"wss://webapi-{key}.{DOMAIN}/ws" for key in ("quote", "trade")}
-SUFFIX = "" if PROVIDER == "futu" else ".moomoo"
-OAUTH_PATH = CONFIG / f"oauth{SUFFIX}.json"
-SUBSCRIPTIONS_PATH = DATA / f"subscriptions{SUFFIX}.json"
 
 
-def read_oauth():
-    auth = json.loads(OAUTH_PATH.read_text())
+class Broker:
+    def __init__(self, provider):
+        self.name = provider
+        domain = DOMAINS[provider]
+        self.api = f"https://webapi.{domain}"
+        self.sockets = {
+            key: f"wss://webapi-{key}.{domain}/ws" for key in ("quote", "trade")
+        }
+        suffix = "" if provider == "futu" else ".moomoo"
+        self.oauth = CONFIG / f"oauth{suffix}.json"
+        self.subscriptions = DATA / f"subscriptions{suffix}.json"
+
+
+BROKERS = {name: Broker(name) for name in DOMAINS}
+
+
+def read_oauth(broker):
+    auth = json.loads(broker.oauth.read_text())
     # Only legacy Futu files may omit the provider.
-    if not isinstance(auth, dict) or auth.get("provider", "futu") != PROVIDER:
+    if not isinstance(auth, dict) or auth.get("provider", "futu") != broker.name:
         raise ValueError("OAuth provider mismatch")
     return auth
 
@@ -57,9 +67,10 @@ class Failure(Exception):
 
 
 class Futu:
-    def __init__(self):
+    def __init__(self, broker):
+        self.broker = broker
         self.client = httpx.AsyncClient(
-            base_url=API, timeout=12, trust_env=False, follow_redirects=False
+            base_url=broker.api, timeout=12, trust_env=False, follow_redirects=False
         )
         self.lock = asyncio.Lock()
         self.until = 0
@@ -70,7 +81,7 @@ class Futu:
             if time.monotonic() < self.until:
                 return self.key
             try:
-                auth = read_oauth()
+                auth = read_oauth(self.broker)
                 body = {k: auth[k] for k in ("client_id", "refresh_token")}
                 resp = await self.client.post(
                     "/oauth2/token", data=dict(body, grant_type="refresh_token")
@@ -116,7 +127,7 @@ class Futu:
 class Channel:
     def __init__(self, name, api, capacity):
         self.name, self.api = name, api
-        self.path = SUBSCRIPTIONS_PATH
+        self.path = api.broker.subscriptions
         self.groups = {}
         if name == "quote" and self.path.exists():
             self.groups = json.loads(self.path.read_text())
@@ -287,7 +298,7 @@ class Channel:
             try:
                 await self.api.token()
                 async with DirectConnection(
-                    SOCKETS[self.name],
+                    self.api.broker.sockets[self.name],
                     proxy=None,
                     open_timeout=12,
                     ping_interval=20,

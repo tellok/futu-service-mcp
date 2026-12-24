@@ -4,14 +4,14 @@
 
 ## 选择服务商
 
-通过 `FUTU_PROVIDER` 选择上游，未设置时默认富途。服务启动和 `admin.py login` 必须使用同一个值。进程启动时读取一次，切换时重建实例。其他值会使启动失败。所有 MCP 工具名称、参数和返回格式保持一致。
+一个容器、一个进程和一个 MCP 入口同时服务富途与 moomoo。全部 12 个 MCP 工具及对应 HTTP JSON 请求均接受 `provider`。例如先用 `futu_accounts({"provider":"moomoo"})` 获取账户，再用 `futu_positions({"provider":"moomoo","account":"123"})` 查询该账户。省略时默认富途，可用 `FUTU_PROVIDER` 设置旧客户端的默认值。非法值直接拒绝。返回值顶层标明服务商。
 
 | 值 | OAuth 配置 | 订阅清单 |
 | --- | --- | --- |
 | `futu` | `/config/oauth.json` | `/data/subscriptions.json` |
 | `moomoo` | `/config/oauth.moomoo.json` | `/data/subscriptions.moomoo.json` |
 
-初次切换需要为对应服务商单独授权。旧版没有 provider 标记的富途配置仍然可用，无需迁移。配置与服务商不匹配时拒绝使用，不回退到另一套凭据。OAuth、REST 和两条 WebSocket 均使用所选服务商的固定域名，不跟随重定向。网关访问密钥只用于本服务，不传给任一上游。
+使用同一个配置目录，分别执行 `admin.py login --provider futu` 和 `admin.py login --provider moomoo`。客户端、令牌刷新、WebSocket、订阅组和缓冲独立，某家未授权时仍能使用另一家。一把网关密钥可以访问两家的数据，只应授予同时有权访问两家的客户端。旧版没有 provider 标记的富途配置仍然可用，无需迁移。配置与服务商不匹配时拒绝使用，不回退到另一套凭据。OAuth、REST 和两条 WebSocket 均使用所选服务商的固定域名，不跟随重定向。网关访问密钥只用于本服务，不传给任一上游。
 
 ## 镜像与运行接口
 
@@ -33,9 +33,9 @@ login 使用 OAuth 公共客户端和 PKCE。只选 quote:read、trade:read 及�
 [Docker MCP Gateway 目录示例](examples/catalog.yaml) 使用 Streamable HTTP。将示例 URL 换为网关可访问的 HTTPS 地址，在 `ALLOWED_HOSTS` 中列出服务接受的主机名，以逗号分隔。通过网关的密钥配置提供 `futu-service.token`，使用 `/config/gateway.env` 中的值。
 
 - /mcp 提供 12 个工具和说明资源，使用方式见 [SKILL.md](SKILL.md)。每个工具也可用 POST /api/tools/工具名，文档在 /docs。
-- GET /events/quote 和 /events/trade 为独立 SSE，使用相同 Bearer。Last-Event-ID 为前次批次游标，每批 data 是 JSON，空批次保活。MCP 客户端可用 futu_events 长轮询。TRADE_STREAM=true 开启交易事件，默认关闭。
-- 订阅意图原子保存到 data/subscriptions.json。每组全量替换，所有组最多 400 项。缓冲按通道独立，默认 2000 条，可通过 BUFFER_EVENTS 调整，每通道约 4 MB JSON。单帧超过 150000 字节将发缺口标记。重启、溢出、断线后检查 gap。上游拒绝部分订阅时通道进入 rejected，修正订阅后重试。
-- 共享同一实例的客户端能读到所有授权账户及事件，也能修改订阅组。不同权限域请分实例部署。/live 检查进程，/ready 检查密钥、令牌刷新、存储和已启用通道。未授权时 /ready 返回 503，网关仍可发现工具。
+- GET /events/quote 和 /events/trade 为独立 SSE，使用查询参数选择服务商，例如 `/events/quote?provider=moomoo`，使用相同 Bearer。Last-Event-ID 为前次批次游标，每批 data 是 JSON，空批次保活。MCP 客户端可用 futu_events 长轮询。TRADE_STREAM=true 开启交易事件，默认关闭。用 `TRADE_STREAM_FUTU`、`TRADE_STREAM_MOOMOO` 单独覆盖。
+- 订阅意图按上表分别原子保存。每组全量替换，每个服务商的所有组最多 400 项。缓冲按通道独立，默认 2000 条，可通过 BUFFER_EVENTS 调整，每通道约 4 MB JSON。单帧超过 150000 字节将发缺口标记。重启、溢出、断线后检查 gap。上游拒绝部分订阅时通道进入 rejected，修正订阅后重试。
+- 共享同一实例的客户端能读到所有授权账户及事件，也能修改订阅组。不同权限域请分实例部署。/live 检查进程，`/ready?provider=futu` 和 `/ready?provider=moomoo` 分别检查密钥、令牌刷新、存储和已启用通道。未授权时 /ready 返回 503，网关仍可发现工具。
 ## 版本与发布
 
 MCP 握手和 HTTP API 共用根目录 `package.json` 的版本号。该清单仅用于版本管理，服务运行时无需 Node.js，也不会发布到 npm。

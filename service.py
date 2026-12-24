@@ -20,7 +20,7 @@ from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from starlette.routing import Route
 
-from channel import CONFIG, DATA, Channel, Failure, Futu
+from channel import BROKERS, PROVIDER, CONFIG, DATA, Channel, Failure, Futu
 
 GUIDE = Path(__file__).with_name("SKILL.md").read_text()
 URI = "skill://futu-service/futu-service/SKILL.md"
@@ -31,19 +31,32 @@ server = Server("futu-service-mcp", version=VERSION)
 manager = StreamableHTTPSessionManager(
     server, stateless=True, json_response=True, max_request_body_size=65536
 )
-api = Futu()
-channels = {
-    name: Channel(
-        name, api, max(1, min(20000, int(os.getenv("BUFFER_EVENTS", "2000"))))
-    )
-    for name in ("quote", "trade")
-}
-trade = os.getenv("TRADE_STREAM", "false").lower() == "true"
-if not trade:
-    channels["trade"].state = "disabled"
+Provider = Literal["futu", "moomoo"]
+default_trade = os.getenv("TRADE_STREAM", "false")
+
+
+class Session:
+    def __init__(self, broker):
+        self.api = Futu(broker)
+        capacity = max(1, min(20000, int(os.getenv("BUFFER_EVENTS", "2000"))))
+        self.channels = {
+            name: Channel(name, self.api, capacity) for name in ("quote", "trade")
+        }
+        self.trade = (
+            os.getenv(f"TRADE_STREAM_{broker.name.upper()}", default_trade).lower()
+            == "true"
+        )
+        if not self.trade:
+            self.channels["trade"].state = "disabled"
+
+
+sessions = {name: Session(broker) for name, broker in BROKERS.items()}
 
 
 class Empty(BaseModel):
+    provider: Provider = Field(
+        PROVIDER, description="服务商，账户和游标仅用于对应服务商"
+    )
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
@@ -129,6 +142,7 @@ class Read(Empty):
 
 
 class Result(BaseModel):
+    provider: Provider | None = None
     ok: bool
     data: dict | list | None = None
     error: str | None = None
@@ -152,12 +166,12 @@ TOOLS = {
         None,
     ),
     "futu_status": (Empty, "查看通道状态、订阅分组和最新游标", None),
-    "futu_events": (Read, "按游标读取短期缓冲中的富途原始推送，gap 表示漏读", None),
+    "futu_events": (Read, "按游标读取短期缓冲中的服务商原始推送，gap 表示漏读", None),
     "futu_get_skill_guide": (Empty, "读取通道使用说明", None),
 }
 HINTS = dict(
     invalid="检查输入参数",
-    rejected="核对富途权限与请求条件",
+    rejected="核对服务商权限与请求条件",
     unavailable="稍后重试只读请求",
     reauthorize="检查 OAuth 凭据或重新授权",
     too_large="缩小查询或订阅范围",
@@ -167,16 +181,22 @@ HINTS = dict(
 
 
 async def dispatch(name, args):
+    provider = None
     start = time.monotonic()
     try:
         if name not in TOOLS:
             raise Failure("invalid")
         model, _, route = TOOLS[name]
         obj = model.model_validate(args)
+        provider = obj.provider
+        session = sessions[provider]
+        channels = session.channels
         if route:
-            params = obj.model_dump(exclude_none=True)
+            params = obj.model_dump(exclude_none=True, exclude={"provider"})
             account = params.pop("account", None)
-            data = await api.query(f"{account}/{route}" if account else route, params)
+            data = await session.api.query(
+                f"{account}/{route}" if account else route, params
+            )
         elif name == "futu_status":
             data = {k: v.status() for k, v in channels.items()}
         elif name == "futu_subscribe":
@@ -192,12 +212,12 @@ async def dispatch(name, args):
             ]
             data = channels["quote"].replace(obj.group, entries)
         elif name == "futu_events":
-            if obj.channel == "trade" and not trade:
+            if obj.channel == "trade" and not session.trade:
                 raise Failure("disabled")
             data = await channels[obj.channel].read(obj.cursor, obj.limit, obj.wait)
         else:
             data = {"uri": URI, "text": GUIDE}
-        result = Result(ok=True, data=data)
+        result = Result(provider=provider, ok=True, data=data)
         if len(result.model_dump_json().encode()) > 200000:
             raise Failure("too_large")
         return result
@@ -214,6 +234,7 @@ async def dispatch(name, args):
                 else "internal"
             )
         return Result(
+            provider=provider,
             ok=False,
             error=kind,
             code=code,
@@ -277,8 +298,9 @@ async def resource(uri):
 async def lifespan(app):
     tasks = [
         asyncio.create_task(c.run())
-        for k, c in channels.items()
-        if k == "quote" or trade
+        for session in sessions.values()
+        for k, c in session.channels.items()
+        if k == "quote" or session.trade
     ]
     async with manager.run():
         try:
@@ -287,7 +309,7 @@ async def lifespan(app):
             for t in tasks:
                 t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            await api.client.aclose()
+            await asyncio.gather(*(s.api.client.aclose() for s in sessions.values()))
 
 
 app = FastAPI(
@@ -349,23 +371,28 @@ async def live():
 
 
 @app.get("/ready", include_in_schema=False)
-async def ready():
+async def ready(provider: Provider = PROVIDER):
+    session = sessions[provider]
     try:
         ok = bool(secret() and os.access(DATA, os.W_OK))
         if ok:
-            await api.token()
+            await session.api.token()
             ok = all(
-                c.state in ("idle", "disabled", "connected") for c in channels.values()
+                c.state in ("idle", "disabled", "connected")
+                for c in session.channels.values()
             )
     except Exception:
         ok = False
-    return JSONResponse({"ready": ok}, 200 if ok else 503)
+    return JSONResponse({"provider": provider, "ready": ok}, 200 if ok else 503)
 
 
 @app.get("/events/{channel}", include_in_schema=False)
-async def stream(channel: Literal["quote", "trade"], request: Request):
+async def stream(
+    channel: Literal["quote", "trade"], request: Request, provider: Provider = PROVIDER
+):
+    session = sessions[provider]
     # Recheck gateway credential on every batch so rotation closes existing streams.
-    if channel == "trade" and not trade:
+    if channel == "trade" and not session.trade:
         return JSONResponse({"error": "disabled"}, 409)
     cursor = request.headers.get("last-event-id")
     try:
@@ -376,7 +403,8 @@ async def stream(channel: Literal["quote", "trade"], request: Request):
 
     async def batches(position):
         while True:
-            page = await channels[channel].read(position, 50, 12)
+            page = await session.channels[channel].read(position, 50, 12)
+            page["provider"] = provider
             key = secret()
             if not key or not secrets.compare_digest(auth, ("Bearer " + key).encode()):
                 return

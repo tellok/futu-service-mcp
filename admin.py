@@ -10,16 +10,17 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
 
-from channel import API, CONFIG, OAUTH_PATH, PROVIDER, read_oauth, save
+from channel import BROKERS, CONFIG, PROVIDER, read_oauth, save
 
 
-def login():
+def login(provider=PROVIDER):
+    broker = BROKERS[provider]
     redirect = "http://localhost:60355/callback"
-    if OAUTH_PATH.exists():
-        client = read_oauth()["client_id"]
+    if broker.oauth.exists():
+        client = read_oauth(broker)["client_id"]
     else:
         r = httpx.post(
-            API + "/oauth2/register",
+            broker.api + "/oauth2/register",
             json={
                 "client_name": "futu-service-mcp",
                 "redirect_uris": [redirect],
@@ -40,7 +41,7 @@ def login():
         .rstrip("=")
     )
     print(
-        API
+        broker.api
         + "/oauth2/authorize/confirm?"
         + urlencode(
             dict(
@@ -61,7 +62,7 @@ def login():
     if url.split("?")[0] != redirect or qs.get("state") != [state]:
         raise SystemExit("Invalid callback")
     response = httpx.post(
-        API + "/oauth2/token",
+        broker.api + "/oauth2/token",
         data=dict(
             grant_type="authorization_code",
             client_id=client,
@@ -78,20 +79,21 @@ def login():
     if ":write" in auth.get("scope", ""):
         raise SystemExit("Write scope refused")
     save(
-        OAUTH_PATH,
-        dict(provider=PROVIDER, client_id=client, refresh_token=auth["refresh_token"]),
+        broker.oauth,
+        dict(provider=provider, client_id=client, refresh_token=auth["refresh_token"]),
     )
-    print(f"OAuth credentials saved for {PROVIDER}")
+    print(f"OAuth credentials saved for {provider}")
 
 
 if __name__ == "__main__":
     os.umask(0o077)
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=["login", "init", "rotate"])
+    parser.add_argument("--provider", choices=sorted(BROKERS), default=PROVIDER)
     args = parser.parse_args()
     CONFIG.mkdir(parents=True, exist_ok=True)
     if args.action == "login":
-        login()
+        login(args.provider)
     else:
         path = CONFIG / "gateway.env"
         if path.exists() and args.action == "init":
