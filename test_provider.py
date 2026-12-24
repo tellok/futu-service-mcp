@@ -26,14 +26,14 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
         self.name = os.getenv("FUTU_PROVIDER", "futu")
         self.domain = "moomoo.com" if self.name == "moomoo" else "futunn.com"
         self.base = "https://webapi." + self.domain
-        self.assertEqual(channel.API, self.base)
+        self.broker = channel.BROKERS[self.name]
+        self.assertEqual(self.broker.api, self.base)
         self.assertEqual(channel.PROVIDER, self.name)
         suffix = ".moomoo" if self.name == "moomoo" else ""
-        self.assertEqual(channel.SUBSCRIPTIONS_PATH.name, f"subscriptions{suffix}.json")
-        self.assertEqual(channel.OAUTH_PATH.name, f"oauth{suffix}.json")
-        self.path = Path(folder.name) / channel.OAUTH_PATH.name
-        for module in (admin, channel):
-            self.enterContext(patch.object(module, "OAUTH_PATH", self.path))
+        self.assertEqual(self.broker.subscriptions.name, f"subscriptions{suffix}.json")
+        self.assertEqual(self.broker.oauth.name, f"oauth{suffix}.json")
+        self.path = Path(folder.name) / self.broker.oauth.name
+        self.enterContext(patch.object(self.broker, "oauth", self.path))
 
     async def test_oauth_and_data_endpoints(self):
         urls = []
@@ -73,7 +73,7 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
             admin.login()
         self.assertEqual(urls[0], self.base + "/oauth2/register")
         self.assertEqual(urls[2], self.base + "/oauth2/token")
-        self.assertEqual(channel.read_oauth()["provider"], self.name)
+        self.assertEqual(channel.read_oauth(self.broker)["provider"], self.name)
 
         def upstream(req):
             self.assertEqual(str(req.url).split(req.url.path)[0], self.base)
@@ -88,7 +88,7 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(200, json={"s": "ok", "d": []})
 
         with patch("channel.httpx.AsyncClient", wraps=httpx.AsyncClient) as factory:
-            api = channel.Futu()
+            api = channel.Futu(self.broker)
             self.assertEqual(factory.call_args.kwargs["base_url"], self.base)
             self.assertFalse(factory.call_args.kwargs["follow_redirects"])
         await api.client.aclose()
@@ -99,7 +99,7 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await api.query("authorized_trd_accs", {}), [])
             for name in ("quote", "trade"):
                 self.assertEqual(
-                    channel.SOCKETS[name], f"wss://webapi-{name}.{self.domain}/ws"
+                    self.broker.sockets[name], f"wss://webapi-{name}.{self.domain}/ws"
                 )
                 ch = channel.Channel(name, api, 5)
                 with patch.object(ch, "send") as send:
@@ -111,7 +111,7 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
                         )
 
     async def test_fail_closed(self):
-        api = channel.Futu()
+        api = channel.Futu(self.broker)
         self.addAsyncCleanup(api.client.aclose)
         other = "futu" if self.name == "moomoo" else "moomoo"
         with (

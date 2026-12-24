@@ -22,7 +22,9 @@ import channel
 import service
 
 (root / "gateway.env").write_text("futu-service.token=" + "x" * 48)
-channel.OAUTH_PATH.write_text(
+broker = channel.BROKERS[channel.PROVIDER]
+api = service.sessions[channel.PROVIDER].api
+broker.oauth.write_text(
     json.dumps(
         {
             "client_id": "test",
@@ -59,9 +61,9 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             page,
         ]
         async with httpx.AsyncClient(
-            base_url=channel.API, transport=httpx.MockTransport(handle)
+            base_url=broker.api, transport=httpx.MockTransport(handle)
         ) as c:
-            with patch.object(service.api, "client", c):
+            with patch.object(api, "client", c):
                 for key, params in zip(service.TOOLS, requests):
                     self.assertTrue((await service.dispatch(key, params)).ok)
                 self.assertFalse(
@@ -77,10 +79,37 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             [x for x in calls if x[0] == "POST"],
             [("POST", "/api/v1.0/accounts/123/orders/detail")],
         )
-        service.api.until = 0
+        api.until = 0
+
+    async def test_concurrent_providers(self):
+        from contextlib import ExitStack
+        from unittest.mock import AsyncMock
+
+        with ExitStack() as stack:
+            clients = {}
+            for name, session in service.sessions.items():
+                clients[name] = stack.enter_context(
+                    patch.object(session.api, "query", AsyncMock(return_value=[name]))
+                )
+            results = await asyncio.gather(
+                *(
+                    service.dispatch(
+                        "futu_positions", {"provider": name, "account": "123"}
+                    )
+                    for name in clients
+                )
+            )
+            for result, name in zip(results, clients):
+                self.assertEqual(result.provider, name)
+                self.assertEqual(result.data, [name])
+                clients[name].assert_awaited_once_with("123/positions", {})
+            invalid = await service.dispatch("futu_accounts", {"provider": "other"})
+            self.assertEqual(invalid.error, "invalid")
+            for client in clients.values():
+                self.assertEqual(client.await_count, 1)
 
     async def test_buffer(self):
-        ch = channel.Channel("trade", None, 2)
+        ch = channel.Channel("trade", api, 2)
         cursor = ch.status()["cursor"]
         for i in range(3):
             await ch.emit({"event_id": i})
@@ -90,7 +119,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             (await ch.read(page["cursor"], 1, 0))["events"], [{"event_id": 2}]
         )
         self.assertTrue(
-            (await channel.Channel("trade", None, 2).read(cursor, 1, 0))["gap"]
+            (await channel.Channel("trade", api, 2).read(cursor, 1, 0))["gap"]
         )
         self.assertTrue(
             (await ch.read(None, 5, 0))["events"] == [{"event_id": 1}, {"event_id": 2}]
@@ -98,6 +127,8 @@ class Tests(unittest.IsolatedAsyncioTestCase):
 
     async def test_ws(self):
         class Fake:
+            broker = channel.BROKERS[channel.PROVIDER]
+
             async def token(self):
                 return "test"
 
@@ -131,7 +162,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         async with serve(upstream, "127.0.0.1", 0) as srv:
             base = "ws://127.0.0.1:" + str(srv.sockets[0].getsockname()[1])
             with patch.dict(
-                channel.SOCKETS, {"quote": base + "/quote", "trade": base + "/trade"}
+                broker.sockets, {"quote": base + "/quote", "trade": base + "/trade"}
             ):
                 ch = channel.Channel("quote", Fake(), 50)
                 tr = channel.Channel("trade", Fake(), 50)
@@ -171,6 +202,17 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             url = "/api/tools/futu_status"
             self.assertEqual(c.post(url, json={}).status_code, 401)
             self.assertTrue(c.post(url, headers=headers, json={}).json()["ok"])
+            for name in service.sessions:
+                self.assertEqual(
+                    c.post(url, headers=headers, json={"provider": name}).json()[
+                        "provider"
+                    ],
+                    name,
+                )
+            self.assertEqual(c.get("/ready?provider=other").status_code, 422)
+            self.assertEqual(
+                c.get("/events/quote?provider=other", headers=headers).status_code, 422
+            )
             self.assertEqual(len(c.get("/openapi.json").json()["paths"]), 12)
             self.assertEqual(
                 c.post(url, headers=headers, json={"extra": 1}).json()["error"],
