@@ -9,5 +9,9 @@ runs:
         package-manager-cache: false
     - shell: bash
       run: |
+        # PR merge refs and release SHAs are checked out detached.
+        if ! git show-ref --verify --quiet refs/heads/main; then
+          git branch --no-track main refs/remotes/origin/main
+        fi
         npm install --global --ignore-scripts pnpm@12.23.0
         pnpm install --frozen-lockfile --ignore-scripts
