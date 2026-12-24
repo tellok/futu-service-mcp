@@ -1,0 +1,9 @@
+{
+  "base": "518fbc4a44df59700afc73dee2f78b2d3298b61b",
+  "package": "futu-service-mcp",
+  "old": "1.0.0",
+  "version": "1.1.0",
+  "changesets": [
+    "dual-provider"
+  ]
+}
